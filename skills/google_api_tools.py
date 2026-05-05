@@ -158,6 +158,49 @@ def list_unread(max_results: int = 10, sender_filter: Optional[str] = None) -> L
     return emails
 
 
+def search_emails(query: str, max_results: int = 5) -> List[Dict[str, Any]]:
+    """Search Gmail by free-text query (from name, subject, keywords).
+
+    Uses Gmail's native search syntax. We pass the query through directly so
+    operators like `from:`, `subject:`, `newer_than:` work, while plain words
+    fall through to full-text match. Metadata-only fetch keeps this cheap.
+    """
+    if not query or not query.strip():
+        return []
+    svc = _gmail()
+    resp = svc.users().messages().list(
+        userId="me", q=query.strip(), maxResults=max_results
+    ).execute()
+    ids = [m["id"] for m in resp.get("messages", [])]
+
+    emails: List[Dict[str, Any]] = []
+    for mid in ids:
+        msg = svc.users().messages().get(
+            userId="me", id=mid, format="metadata",
+            metadataHeaders=["From", "Subject", "Date", "Message-ID"]
+        ).execute()
+        headers = msg.get("payload", {}).get("headers", [])
+        from_raw = _header(headers, "From")
+        if "<" in from_raw:
+            from_name = from_raw.split("<")[0].strip().strip('"')
+            from_email = from_raw.split("<")[1].rstrip(">").strip()
+        else:
+            from_name = from_raw
+            from_email = from_raw
+        emails.append({
+            "id": mid,
+            "thread_id": msg.get("threadId", ""),
+            "from": from_email,
+            "from_name": from_name,
+            "subject": _header(headers, "Subject"),
+            "snippet": msg.get("snippet", ""),
+            "received_at": _header(headers, "Date"),
+            "rfc822_message_id": _header(headers, "Message-ID"),
+            "labels": msg.get("labelIds", []),
+        })
+    return emails
+
+
 def get_email(email_id: str) -> Dict[str, Any]:
     """Fetch full body of one message."""
     svc = _gmail()
@@ -213,14 +256,58 @@ def stage_draft(
     subject: str,
     body: str,
     in_reply_to: Optional[str] = None,
+    email_id: Optional[str] = None,
+    thread_id: Optional[str] = None,
 ) -> Dict[str, Any]:
-    """Stage a draft locally — nothing is sent until commit_draft()."""
+    """Stage a draft locally — nothing is sent until commit_draft().
+
+    If email_id is given (and in_reply_to is not), we look up the source
+    message to populate `in_reply_to` with its RFC-822 Message-ID and
+    capture `thread_id` so the commit ties the reply to the original thread.
+    """
+    # Drop any unresolved sentinels that leaked through from the planner.
+    def _is_sentinel(v: Optional[str]) -> bool:
+        return isinstance(v, str) and (
+            v.startswith("from_search_result_") or v in ("most_urgent_from_summary", "resolve_from_most_urgent")
+        )
+    if _is_sentinel(email_id):
+        email_id = None
+    if _is_sentinel(thread_id):
+        thread_id = None
+    if _is_sentinel(in_reply_to):
+        in_reply_to = None
+    if _is_sentinel(to):
+        to = ""
+
+    if email_id and not (in_reply_to and thread_id):
+        try:
+            svc = _gmail()
+            src = svc.users().messages().get(
+                userId="me", id=email_id, format="metadata",
+                metadataHeaders=["Message-ID", "Subject", "From"]
+            ).execute()
+            headers = src.get("payload", {}).get("headers", [])
+            in_reply_to = in_reply_to or _header(headers, "Message-ID")
+            thread_id = thread_id or src.get("threadId", "")
+            src_subject = _header(headers, "Subject")
+            src_from = _header(headers, "From")
+            src_snippet = src.get("snippet", "")
+        except Exception:
+            src_subject = src_from = src_snippet = ""
+    else:
+        src_subject = src_from = src_snippet = ""
+
     staged_id = f"DRF-{uuid.uuid4().hex[:8]}"
     preview = {
         "to": to,
         "subject": subject,
         "body": body,
         "in_reply_to": in_reply_to,
+        "thread_id": thread_id,
+        "reply_to_email_id": email_id,
+        "original_subject": src_subject,
+        "original_from": src_from,
+        "original_snippet": src_snippet,
     }
     STAGED_DRAFTS[staged_id] = preview
     return {
@@ -248,8 +335,14 @@ def commit_draft(staged_id: str, consent_token: str) -> Dict[str, Any]:
         mime["References"] = preview["in_reply_to"]
 
     raw = base64.urlsafe_b64encode(mime.as_bytes()).decode()
+    msg_body: Dict[str, Any] = {"raw": raw}
+    tid = preview.get("thread_id")
+    # Gmail thread IDs are lowercase hex strings. Anything else (e.g. an
+    # unresolved planner sentinel) would 400 with "Invalid thread_id value".
+    if isinstance(tid, str) and tid and all(c in "0123456789abcdef" for c in tid.lower()):
+        msg_body["threadId"] = tid
     result = svc.users().drafts().create(
-        userId="me", body={"message": {"raw": raw}}
+        userId="me", body={"message": msg_body}
     ).execute()
 
     draft_id = result.get("id", "")

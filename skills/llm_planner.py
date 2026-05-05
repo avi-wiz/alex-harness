@@ -69,6 +69,12 @@ SKILL_CATALOG: List[Dict[str, Any]] = [
         "params": {"email_id": "str"},
     },
     {
+        "name": "email.search",
+        "tags": ["read", "email"],
+        "purpose": "Search inbox by free-text (sender name, subject, keywords). Use this when the user references a specific email by sender or topic that may not be unread.",
+        "params": {"query": "str (Gmail search syntax allowed; e.g. 'from:Priya Q2 planning')", "max_results": "int (default 5)"},
+    },
+    {
         "name": "email.summarize",
         "tags": ["read", "email"],
         "purpose": "Summarize a list of emails (or unread inbox if `emails` omitted).",
@@ -77,8 +83,8 @@ SKILL_CATALOG: List[Dict[str, Any]] = [
     {
         "name": "email.stage_draft",
         "tags": ["write", "staged", "email"],
-        "purpose": "STAGE an email draft — never sends. ALWAYS needs_consent: true.",
-        "params": {"to": "str (email)", "subject": "str", "body": "str", "in_reply_to": "str (optional msg id)"},
+        "purpose": "STAGE an email draft — never sends. ALWAYS needs_consent: true. If replying to a known message, pass `email_id` (and/or `thread_id`) so the draft threads correctly.",
+        "params": {"to": "str (email)", "subject": "str", "body": "str", "in_reply_to": "str (optional rfc822 msg id)", "email_id": "str (optional — Gmail id of source message)", "thread_id": "str (optional — Gmail thread id)"},
     },
     {
         "name": "email.commit_draft",
@@ -230,6 +236,51 @@ Note in the example above:
   - The draft branch sets `needs_consent: true` (AGENTS.md rule #1).
   - The dependency on the summary is encoded as a sentinel param string
     (`"most_urgent_from_summary"`) — NOT by collapsing into one branch.
+
+# Few-shot example — reply-to-specific-email (search-then-stage pattern)
+
+User query: "Draft a reply to the email from Priya Raman about Q2 planning"
+
+Correct output:
+{
+  "intents": [
+    {"type": "email_draft_reply", "confidence": 0.92,
+     "params": {"sender": "Priya Raman", "topic": "Q2 planning"}}
+  ],
+  "plan": [
+    {
+      "skill": "email.search",
+      "params": {"query": "from:Priya Raman Q2 planning", "max_results": 3},
+      "branch": "intent#0:email_draft_reply",
+      "needs_consent": false,
+      "rationale": "find the specific message the user wants to reply to"
+    },
+    {
+      "skill": "email.stage_draft",
+      "params": {
+        "email_id": "from_search_result_0",
+        "thread_id": "from_search_result_0",
+        "to": "from_search_result_0",
+        "subject": "Re: <subject from search>",
+        "body": "Hi Priya,\\n\\nThanks for the Q2 planning note — quick reply to follow.\\n\\nBest,\\nAlex",
+        "tone": "professional"
+      },
+      "branch": "intent#0:email_draft_reply",
+      "needs_consent": true,
+      "rationale": "stage a threaded reply to the matched message; consent required"
+    }
+  ]
+}
+
+Notes on this pattern:
+  - When the user names a specific email (by sender + topic / subject), prefer
+    `email.search` over `person.resolve`. `person.resolve` finds a person;
+    `email.search` finds the actual message you need `email_id`/`thread_id` from.
+  - Use the sentinel string `"from_search_result_0"` for `email_id`,
+    `thread_id`, and `to` — the executor will substitute fields from the first
+    search hit (id, threadId, from-address respectively).
+  - Both steps share the SAME branch (single intent: reply to one email).
+  - `needs_consent: true` only on the stage_draft step.
 
 # Few-shot example — single-intent (for contrast)
 

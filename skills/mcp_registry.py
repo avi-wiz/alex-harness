@@ -123,6 +123,14 @@ def _bootstrap_default_skills(reg: MCPRegistry) -> None:
         tags=["read", "email"],
     ))
     reg.add_skill(SkillSpec(
+        name="email.search",
+        description="Search inbox by free-text query (Gmail operators supported: from:, subject:, etc).",
+        input_schema={"query": "str", "max_results": "int (default 5)"},
+        output_schema={"emails": "list", "count": "int"},
+        fn=fixtures.skill_email_search,
+        tags=["read", "email"],
+    ))
+    reg.add_skill(SkillSpec(
         name="email.summarize",
         description="Summarize a list of emails (or unread inbox if no list given).",
         input_schema={"emails": "list (optional)", "from": "str (optional)"},

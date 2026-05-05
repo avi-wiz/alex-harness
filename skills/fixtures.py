@@ -85,12 +85,26 @@ def skill_email_summarize(params: Dict[str, Any], trace: "ExecutionTrace") -> Di
 
 
 def skill_email_stage_draft(params: Dict[str, Any], trace: "ExecutionTrace") -> Dict[str, Any]:
-    return _email_impl.stage_draft(
+    kwargs = dict(
         to=params["to"],
         subject=params.get("subject", "(no subject)"),
         body=params.get("body", ""),
         in_reply_to=params.get("in_reply_to"),
     )
+    if _USING_REAL_API:
+        kwargs["email_id"] = params.get("email_id")
+        kwargs["thread_id"] = params.get("thread_id")
+    return _email_impl.stage_draft(**kwargs)
+
+
+def skill_email_search(params: Dict[str, Any], trace: "ExecutionTrace") -> Dict[str, Any]:
+    if not _USING_REAL_API or not hasattr(_email_impl, "search_emails"):
+        return {"emails": [], "count": 0, "note": "search not available without real Gmail API"}
+    emails = _email_impl.search_emails(
+        query=params.get("query", ""),
+        max_results=int(params.get("max_results", 5)),
+    )
+    return {"emails": emails, "count": len(emails)}
 
 
 def skill_email_commit_draft(params: Dict[str, Any], trace: "ExecutionTrace") -> Dict[str, Any]:

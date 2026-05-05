@@ -437,11 +437,24 @@ def process_query(
     # ---- ACT: execute branches in sequence (parallel-ready data shape) ---
     branch_results: Dict[str, Any] = {}
     consent_prompts: List[Dict[str, Any]] = []
+    last_search_hits: List[Dict[str, Any]] = []
 
     for step in plan:
         branch = step.get("branch", "main")
+        # Resolve search-result sentinels (e.g. "from_search_result_0") before exec.
+        step = _resolve_search_sentinels(step, last_search_hits)
         result = _execute_plan_step(step, registry, trace)
-        branch_results[branch] = result
+        # Capture search hits so a later same-branch step can reference them.
+        if isinstance(result, dict) and step.get("skill") == "email.search":
+            last_search_hits = result.get("emails", []) or []
+            # Preserve search result on its own branch key so it surfaces.
+            existing = branch_results.get(branch)
+            if existing is None:
+                branch_results[branch] = result
+            else:
+                branch_results[branch] = {"search": result, **(existing if isinstance(existing, dict) else {})}
+        else:
+            branch_results[branch] = result
 
         # Surface any staged-task consent prompts.
         if isinstance(result, dict) and result.get("requires_consent"):
@@ -494,6 +507,47 @@ def process_query(
         "needs_consent": bool(consent_prompts),
         "consent_prompts": consent_prompts,
     }
+
+
+# === ALEX UPDATE === resolve "from_search_result_<i>" sentinels in plan params.
+_SEARCH_SENTINEL_RE = __import__("re").compile(r"^from_search_result_(\d+)$")
+
+
+def _resolve_search_sentinels(step: Dict[str, Any], hits: List[Dict[str, Any]]) -> Dict[str, Any]:
+    """Replace `from_search_result_<i>` sentinels in step params with real fields.
+
+    Field mapping for stage_draft:
+        email_id   -> hits[i]["id"]
+        thread_id  -> hits[i]["thread_id"]
+        to         -> hits[i]["from"]
+        subject    -> if value contains "<subject from search>", replace with hits[i]["subject"]
+    """
+    if not hits:
+        return step
+    params = dict(step.get("params") or {})
+    for key in ("email_id", "thread_id", "to"):
+        v = params.get(key)
+        if not isinstance(v, str):
+            continue
+        m = _SEARCH_SENTINEL_RE.match(v)
+        if not m:
+            continue
+        idx = int(m.group(1))
+        if idx >= len(hits):
+            continue
+        hit = hits[idx]
+        if key == "email_id":
+            params[key] = hit.get("id", "")
+        elif key == "thread_id":
+            params[key] = hit.get("thread_id", "")
+        elif key == "to":
+            params[key] = hit.get("from", "")
+    subj = params.get("subject")
+    if isinstance(subj, str) and "<subject from search>" in subj and hits:
+        params["subject"] = subj.replace("<subject from search>", hits[0].get("subject", ""))
+    out = dict(step)
+    out["params"] = params
+    return out
 
 
 # === ALEX UPDATE === route auto/manual consent to the right commit skill.
@@ -1066,6 +1120,18 @@ def _render_staged_draft(branch: str, color: str, staged: Dict[str, Any]) -> Non
     ]
     if preview.get("in_reply_to"):
         lines.append(f"[dim]In-reply-to[/dim] {preview['in_reply_to']}")
+    if preview.get("original_from") or preview.get("original_subject"):
+        lines.append("")
+        lines.append("[bold dim]──── replying to ────[/bold dim]")
+        if preview.get("original_from"):
+            lines.append(f"[dim]from[/dim]    {preview['original_from']}")
+        if preview.get("original_subject"):
+            lines.append(f"[dim]subject[/dim] {preview['original_subject']}")
+        if preview.get("original_snippet"):
+            snip = preview['original_snippet']
+            if len(snip) > 200:
+                snip = snip[:200].rstrip() + "…"
+            lines.append(f"[italic dim]{snip}[/italic dim]")
     lines.append(f"[dim]staged_id[/dim]  {staged_id}")
     lines.append("")
     lines.append("[bold dim]──── body ────[/bold dim]")
