@@ -2,3 +2,4 @@ traces/
 artifacts/
 env/
 token.json
+credentials.json
